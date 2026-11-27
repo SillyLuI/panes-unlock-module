@@ -64,6 +64,10 @@ public class MultiAppHookModule implements IXposedHookLoadPackage {
     private static final String K_UNLOCKED = "io.github.yishisanren.panes.extra.LICENSE_UNLOCKED";
     private static final String K_TRIAL = "io.github.yishisanren.panes.extra.LICENSE_TRIAL";
     private static final String K_MACHINE = "io.github.yishisanren.panes.extra.LICENSE_MACHINE";
+    /** 4.0 新增：功能位掩码（int），SystemUiLicense.eeoiwauty 用它按位判断单个功能是否放行。 */
+    private static final String K_ALLOWED = "io.github.yishisanren.panes.extra.LICENSE_ALLOWED";
+    /** 4.0 新增：是否走服务端回执；置 true 可跳过“回执伪造”判定。 */
+    private static final String K_BACKED = "io.github.yishisanren.panes.extra.LICENSE_BACKED";
     private static final long TRIAL_FOREVER = 4102444800000L; // 2100-01-01
 
     /** 已加载类名→Class 缓存：R8 每版改名，靠它从调用栈“按名字”找回授权类。 */
@@ -677,8 +681,16 @@ public class MultiAppHookModule implements IXposedHookLoadPackage {
             @Override
             protected void afterHookedMethod(MethodHookParam p) {
                 String k = (String) p.args[0];
-                if (K_UNLOCKED.equals(k) || K_TRIAL.equals(k)) {
+                if (K_UNLOCKED.equals(k) || K_TRIAL.equals(k) || K_BACKED.equals(k)) {
                     p.setResult(true);
+                }
+            }
+        };
+        XC_MethodHook intHook = new XC_MethodHook() {
+            @Override
+            protected void afterHookedMethod(MethodHookParam p) {
+                if (K_ALLOWED.equals(p.args[0])) {
+                    p.setResult(Integer.MAX_VALUE);
                 }
             }
         };
@@ -719,6 +731,8 @@ public class MultiAppHookModule implements IXposedHookLoadPackage {
         hookIfPresent(baseBundle, longHook, "getLong", String.class, long.class);
         hookIfPresent(baseBundle, strHook, "getString", String.class);
         hookIfPresent(baseBundle, strHook, "getString", String.class, String.class);
+        hookIfPresent(baseBundle, intHook, "getInt", String.class);
+        hookIfPresent(baseBundle, intHook, "getInt", String.class, int.class);
         hookIfPresent(baseBundle, putDiscover, "putBoolean", String.class, boolean.class);
         hookIfPresent(baseBundle, putDiscover, "putLong", String.class, long.class);
     }
@@ -1034,7 +1048,10 @@ public class MultiAppHookModule implements IXposedHookLoadPackage {
             "zbwqbndju",  // 3.5.8  授权状态类（libowuke 功能闸门）
             "hkqdgez",    // 3.5.18 授权状态类（aakbvzpyv 功能闸门）
             "robxfhth",   // 3.5.18 许可校验类（aehkxpgre 功能闸门）
-            "mmuflo"      // 3.5.18 篡改判定结果类（TamperVerdict）
+            "mmuflo",     // 3.5.18 篡改判定结果类（TamperVerdict）
+            "xdqvmiak",   // 4.0.9 授权状态类（eoxwpqyk 功能闸门）
+            "lpkywaxg",   // 4.0.9 许可校验类（hzvvyg 功能闸门）
+            "ljzmbywks"   // 4.0.9 篡改判定结果类（TamperVerdict）
     };
     /** 防止 installAllFromLoader 触发的 loadClass 再次进入而无限递归。 */
     private static final ThreadLocal<Boolean> EXPANDING = new ThreadLocal<Boolean>();
@@ -1091,9 +1108,10 @@ public class MultiAppHookModule implements IXposedHookLoadPackage {
         if (PANES_LICENSE_CLASS.equals(n)) {
             installLicenseHooks(c);
         } else if (PANES_LICENSE_358.equals(n) || PANES_LICENSE_3518.equals(n)
-                || PANES_LICENSE_3518B.equals(n)) {
+                || PANES_LICENSE_3518B.equals(n) || PANES_LICENSE_409.equals(n)
+                || PANES_LICENSE_409B.equals(n)) {
             hookPanesGateByShape(c);
-        } else if (PANES_TAMPER_3518.equals(n)) {
+        } else if (PANES_TAMPER_3518.equals(n) || PANES_TAMPER_409.equals(n)) {
             hookTamperVerdict(c);
         } else if (PANES_CONTROLLER_CLASS.equals(n)) {
             hookController(c);
@@ -1370,9 +1388,13 @@ public class MultiAppHookModule implements IXposedHookLoadPackage {
     private static final String PANES_LICENSE_358 = "zbwqbndju";
     private static final String PANES_LICENSE_3518 = "hkqdgez";
     private static final String PANES_LICENSE_3518B = "robxfhth";
+    /** 4.0.9：授权状态类（eoxwpqyk(hpcqaucj)Z 闸门）与许可校验类（hzvvyg(hpcqaucj)Z 闸门）。 */
+    private static final String PANES_LICENSE_409 = "xdqvmiak";
+    private static final String PANES_LICENSE_409B = "lpkywaxg";
 
-    /** 3.5.18 的篡改判定结果类（TamperVerdict：tampered/families/modules/coResident/suspects）。 */
+    /** 篡改判定结果类（TamperVerdict：tampered/families/modules/coResident/suspects）。 */
     private static final String PANES_TAMPER_3518 = "mmuflo";
+    private static final String PANES_TAMPER_409 = "ljzmbywks";
 
     /**
      * 3.5.18 新增的“篡改模块检测”：vritflvck 枚举已安装应用 + 扫 /data/app 路径，
@@ -1399,6 +1421,12 @@ public class MultiAppHookModule implements IXposedHookLoadPackage {
                 p.setResult(new java.util.ArrayList<Object>());
             }
         };
+        XC_MethodHook emptyMap = new XC_MethodHook() {
+            @Override
+            protected void beforeHookedMethod(MethodHookParam p) {
+                p.setResult(new java.util.HashMap<Object, Object>());
+            }
+        };
         int n = 0;
         for (java.lang.reflect.Method m : clazz.getDeclaredMethods()) {
             if (m.isSynthetic() || m.isBridge()) continue;
@@ -1413,6 +1441,12 @@ public class MultiAppHookModule implements IXposedHookLoadPackage {
             } else if (java.util.List.class.isAssignableFrom(rt)) {
                 try {
                     XposedBridge.hookAllMethods(clazz, m.getName(), emptyList);
+                    n++;
+                } catch (Throwable ignored) {
+                }
+            } else if (java.util.Map.class.isAssignableFrom(rt)) {
+                try {
+                    XposedBridge.hookAllMethods(clazz, m.getName(), emptyMap);
                     n++;
                 } catch (Throwable ignored) {
                 }
