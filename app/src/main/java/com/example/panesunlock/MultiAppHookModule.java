@@ -1051,7 +1051,12 @@ public class MultiAppHookModule implements IXposedHookLoadPackage {
             "mmuflo",     // 3.5.18 篡改判定结果类（TamperVerdict）
             "xdqvmiak",   // 4.0.9 授权状态类（eoxwpqyk 功能闸门）
             "lpkywaxg",   // 4.0.9 许可校验类（hzvvyg 功能闸门）
-            "ljzmbywks"   // 4.0.9 篡改判定结果类（TamperVerdict）
+            "ljzmbywks",  // 4.0.9 篡改判定结果类（TamperVerdict）
+            // ---- 4.1.5 ----
+            "ypgyuyyz",   // 4.1.5 授权/功能闸门：qiwint(功能位)Z，放行置顶/12 小窗/沉浸/场景/比价/休眠
+            "aeyrgd",     // 4.1.5 功能证明闸门：walzaltsv(功能位)Z
+            "jhbdrj",     // 4.1.5 解锁票据的功能位判定：jjzrwja(功能位)Z
+            "tbpfbl"      // 4.1.5 篡改判定结果（TamperVerdict）：xcigvbres()Z
     };
     /** 防止 installAllFromLoader 触发的 loadClass 再次进入而无限递归。 */
     private static final ThreadLocal<Boolean> EXPANDING = new ThreadLocal<Boolean>();
@@ -1109,9 +1114,12 @@ public class MultiAppHookModule implements IXposedHookLoadPackage {
             installLicenseHooks(c);
         } else if (PANES_LICENSE_358.equals(n) || PANES_LICENSE_3518.equals(n)
                 || PANES_LICENSE_3518B.equals(n) || PANES_LICENSE_409.equals(n)
-                || PANES_LICENSE_409B.equals(n)) {
+                || PANES_LICENSE_409B.equals(n)
+                || PANES_LICENSE_415.equals(n) || PANES_GATE_415A.equals(n)
+                || PANES_GATE_415B.equals(n)) {
             hookPanesGateByShape(c);
-        } else if (PANES_TAMPER_3518.equals(n) || PANES_TAMPER_409.equals(n)) {
+        } else if (PANES_TAMPER_3518.equals(n) || PANES_TAMPER_409.equals(n)
+                || PANES_TAMPER_415.equals(n)) {
             hookTamperVerdict(c);
         } else if (PANES_CONTROLLER_CLASS.equals(n)) {
             hookController(c);
@@ -1147,6 +1155,8 @@ public class MultiAppHookModule implements IXposedHookLoadPackage {
                     Class<?> c = (Class<?>) r;
                     String n = c.getName();
                     cacheClass(n, c);
+                    // 跨版本主通道：不看类名，只看“形状”。写死名单只作为快速路径兜底。
+                    autoShapeHook(c);
                     if (!isTarget(n)) return;
                     // 命中任一目标类：用它自己的加载器把其余目标类一并补挂（含已提前加载的）
                     installAllFromLoader(c.getClassLoader());
@@ -1162,12 +1172,110 @@ public class MultiAppHookModule implements IXposedHookLoadPackage {
         }
     }
 
+    // ---------------- 跨版本：按“形状”自动发现，不认类名 ----------------
+
+    /** 已按形状处理过的类；WeakHashMap 避免长期持有格窗的 LSPModuleClassLoader 类导致泄漏。 */
+    private static final Map<Class<?>, Boolean> SHAPE_HOOKED =
+            java.util.Collections.synchronizedMap(new java.util.WeakHashMap<Class<?>, Boolean>());
     /**
-     * 方案 B：在格窗 App / SystemUI 宿主进程里，把本模块包（com.example.panesunlock）
-     * 从 PackageManager 的查询结果中剔除。格窗的篡改检测
-     * （Liinhapqy.gmqotxpug）正是通过 getInstalledApplications 枚举已装应用、
-     * 再检查 xposedmodule + xposedscope 来发现本模块的——只要枚举不到，就不会报警。
-     * 即使未来格窗改成"凡 xposedmodule 即报警"也能挡住（因为包本身被隐藏）。
+     * 功能位枚举的稳定特征。格窗每版都会给枚举换类名，但常量名从不改；
+     * 4.0.x/4.1.x 依次出现 COMPARE / SCENES / WIDE_VIDEO / PAUSE / TIERS / IMMERSIVE / RECENT_CLIP。
+     */
+    private static final String[] FEATURE_ENUM_MARKERS = {
+            "IMMERSIVE", "COMPARE", "SCENES", "WIDE_VIDEO", "RECENT_CLIP"
+    };
+
+    /**
+     * 跨版本主机制：类一加载就按结构识别，命中即挂，不依赖 R8 改名。
+     *
+     * 1) 功能闸门：存在 boolean(枚举) 方法，且该枚举的常量含 IMMERSIVE 等功能位
+     *    → 交给 hookPanesGateByShape 整类放行（4.1.5 的 ypgyuyyz.qiwint、
+     *      aeyrgd.walzaltsv、jhbdrj.jjzrwja 都由这条路径命中，无需写死类名）。
+     * 2) 篡改判定 TamperVerdict：构造参数形状固定为 (Z, List, List, Z, List, Map)，
+     *    这个组合极独特 → 交给 hookTamperVerdict（无参 boolean 恒 false、集合恒空）。
+     *
+     * 只扫描“默认包”的类：R8 把格窗自己的类全部丢在默认包，正常库/业务类都带包名，
+     * 因此这一步的反射开销只落在几百个混淆类上，可以忽略。
+     */
+    private static void autoShapeHook(Class<?> c) {
+        try {
+            if (c == null || c.isInterface() || c.isArray() || c.isEnum()) return;
+            String n = c.getName();
+            if (n == null || n.isEmpty() || n.indexOf('.') >= 0) return;
+            if (SHAPE_HOOKED.containsKey(c)) return;
+
+            java.lang.reflect.Method[] methods;
+            try {
+                methods = c.getDeclaredMethods();
+            } catch (Throwable t) {
+                return;
+            }
+            for (java.lang.reflect.Method m : methods) {
+                if (m.isSynthetic() || m.isBridge()) continue;
+                if (m.getReturnType() != boolean.class) continue;
+                Class<?>[] ps = m.getParameterTypes();
+                if (ps.length != 1 || !ps[0].isEnum()) continue;
+                if (!hasFeatureFlag(ps[0])) continue;
+                SHAPE_HOOKED.put(c, Boolean.TRUE);
+                XposedBridge.log("[PanesUnlock] 形状命中功能闸门: " + n + "." + m.getName()
+                        + "(" + ps[0].getName() + ")");
+                hookPanesGateByShape(c, true);
+                return;
+            }
+
+            if (isTamperVerdictShape(c)) {
+                SHAPE_HOOKED.put(c, Boolean.TRUE);
+                XposedBridge.log("[PanesUnlock] 形状命中篡改判定: " + n);
+                hookTamperVerdict(c);
+            }
+        } catch (Throwable ignored) {
+            // 任何反射异常都不能影响宿主启动
+        }
+    }
+
+    /**
+     * 读枚举常量名判断是不是“功能位枚举”。
+     * 用 Field.isEnumConstant() 而不是 getEnumConstants()，避免在 loadClass 期间提前触发枚举类初始化。
+     */
+    private static boolean hasFeatureFlag(Class<?> enumType) {
+        try {
+            for (java.lang.reflect.Field f : enumType.getDeclaredFields()) {
+                if (!f.isEnumConstant()) continue;
+                String fn = f.getName();
+                for (String marker : FEATURE_ENUM_MARKERS) {
+                    if (marker.equals(fn)) return true;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return false;
+    }
+
+    /** TamperVerdict 的形状：(boolean, List, List, boolean, List, Map)。 */
+    private static boolean isTamperVerdictShape(Class<?> c) {
+        try {
+            for (java.lang.reflect.Constructor<?> ct : c.getDeclaredConstructors()) {
+                Class<?>[] ps = ct.getParameterTypes();
+                if (ps.length != 6) continue;
+                if (ps[0] != boolean.class || ps[3] != boolean.class) continue;
+                if (!java.util.List.class.isAssignableFrom(ps[1])) continue;
+                if (!java.util.List.class.isAssignableFrom(ps[2])) continue;
+                if (!java.util.List.class.isAssignableFrom(ps[4])) continue;
+                if (!java.util.Map.class.isAssignableFrom(ps[5])) continue;
+                return true;
+            }
+        } catch (Throwable ignored) {
+        }
+        return false;
+    }
+
+    /**
+     * 通用防检测（跨版本锚点一：数据源）。
+     *
+     * 格窗各版本的篡改检测换过好几个类名，但取数方式从没变：都是枚举已装应用 /
+     * 查 PackageInfo，再从 metaData 里找 xposedmodule / xposedscope 来点名模块。
+     * 所以这里不猜检测类，直接把“所有 Xposed 模块”从包管理结果里抹掉——
+     * 检测器拿到的世界是干净的，verdict 自然为 false，且以后新增的检测维度只要还查包也失效。
      */
     private static void hookHideModulePackage(XC_LoadPackage.LoadPackageParam lp) {
         try {
@@ -1180,30 +1288,74 @@ public class MultiAppHookModule implements IXposedHookLoadPackage {
                     if (!(r instanceof List)) return;
                     List<?> list = (List<?>) r;
                     try {
-                        list.removeIf(o -> o != null && MODULE_PKG.equals(
-                                XposedHelpers.getObjectField(o, "packageName")));
+                        java.util.Iterator<?> it = list.iterator();
+                        while (it.hasNext()) {
+                            Object o = it.next();
+                            if (isXposedModuleEntry(o)) {
+                                try {
+                                    it.remove();
+                                } catch (Throwable ignored) {
+                                    // 不可变集合：退化为不改
+                                }
+                            }
+                        }
                     } catch (Throwable ignored) {
-                        // 个别 ROM 返回不可变列表，忽略即可
                     }
                 }
             };
             XposedBridge.hookAllMethods(apm, "getInstalledApplications", filter);
             XposedBridge.hookAllMethods(apm, "getInstalledPackages", filter);
-            // getPackageInfo 直接抛 NameNotFound，让检测拿不到本模块信息
+            try {
+                XposedBridge.hookAllMethods(apm, "getInstalledModules", filter);
+            } catch (Throwable ignored) {
+                // 低版本没有该方法
+            }
+            // 单个查询：命中模块就当作“没装”
             XposedBridge.hookAllMethods(apm, "getPackageInfo", new XC_MethodHook() {
                 @Override
-                protected void beforeHookedMethod(MethodHookParam p) {
-                    if (p.args.length > 0 && MODULE_PKG.equals(p.args[0])) {
-                        p.setThrowable(
-                                new android.content.pm.PackageManager.NameNotFoundException(MODULE_PKG));
-                    }
+                protected void afterHookedMethod(MethodHookParam p) {
+                    if (p.getResult() == null) return;
+                    if (!isXposedModuleEntry(p.getResult())) return;
+                    Object pkg = (p.args != null && p.args.length > 0) ? p.args[0] : MODULE_PKG;
+                    p.setThrowable(new android.content.pm.PackageManager
+                            .NameNotFoundException(String.valueOf(pkg)));
                 }
             });
-            XposedBridge.log("[PanesUnlock] 已隐藏模块包 " + MODULE_PKG
-                    + "（防格窗篡改检测），进程 " + lp.packageName);
+            XposedBridge.log("[PanesUnlock] 已隐藏所有 Xposed 模块（防格窗篡改检测），进程 "
+                    + lp.packageName);
         } catch (Throwable t) {
             XposedBridge.log("[PanesUnlock] 隐藏模块包失败: " + t);
         }
+    }
+
+    /** 判断 PackageManager 返回的 ApplicationInfo / PackageInfo / ModuleInfo 是否为 Xposed 模块。 */
+    private static boolean isXposedModuleEntry(Object o) {
+        if (o == null) return false;
+        String pkg = null;
+        try {
+            pkg = (String) XposedHelpers.getObjectField(o, "packageName");
+        } catch (Throwable ignored) {
+        }
+        if (pkg != null && pkg.startsWith(MODULE_PKG)) return true;
+        Object meta = null;
+        try {
+            meta = XposedHelpers.getObjectField(o, "metaData");
+        } catch (Throwable ignored) {
+        }
+        if (meta instanceof android.os.Bundle) {
+            android.os.Bundle b = (android.os.Bundle) meta;
+            if (b.containsKey("xposedmodule") || b.containsKey("xposeddescription")
+                    || b.containsKey("xposedminversion") || b.containsKey("xposedscope")) {
+                return true;
+            }
+        } else if (meta instanceof Map) {
+            Map<?, ?> m = (Map<?, ?>) meta;
+            if (m.containsKey("xposedmodule") || m.containsKey("xposeddescription")
+                    || m.containsKey("xposedminversion") || m.containsKey("xposedscope")) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static synchronized void installLicenseHooks(Class<?> clazz) {
@@ -1395,6 +1547,15 @@ public class MultiAppHookModule implements IXposedHookLoadPackage {
     /** 篡改判定结果类（TamperVerdict：tampered/families/modules/coResident/suspects）。 */
     private static final String PANES_TAMPER_3518 = "mmuflo";
     private static final String PANES_TAMPER_409 = "ljzmbywks";
+    /**
+     * 4.1.5 的一组类（R8 名）：功能闸门三处 + 篡改判定结果。
+     * 功能位枚举为 ehhaujap（COMPARE/SCENES/WIDE_VIDEO/PAUSE/TIERS/IMMERSIVE/RECENT_CLIP），
+     * 闸门方法形状统一为 boolean(枚举)，因此走 hookPanesGateByShape 按形状放行。
+     */
+    private static final String PANES_LICENSE_415 = "ypgyuyyz";  // qiwint(功能位)Z
+    private static final String PANES_GATE_415A = "aeyrgd";     // walzaltsv(功能位)Z
+    private static final String PANES_GATE_415B = "jhbdrj";     // jjzrwja(功能位)Z
+    private static final String PANES_TAMPER_415 = "tbpfbl";    // TamperVerdict.xcigvbres()Z
 
     /**
      * 3.5.18 新增的“篡改模块检测”：vritflvck 枚举已安装应用 + 扫 /data/app 路径，
@@ -1466,6 +1627,14 @@ public class MultiAppHookModule implements IXposedHookLoadPackage {
      * 这样即使方法名再变，只要类名进了 TARGET_CLASSES 就能命中。
      */
     private static synchronized void hookPanesGateByShape(Class<?> clazz) {
+        hookPanesGateByShape(clazz, false);
+    }
+
+    /**
+     * @param requireFeatureEnum true 表示调用方是“形状发现”，此时只处理参数枚举确实带功能位常量
+     *                           （IMMERSIVE 等）的方法，避免误伤其它 boolean(枚举)；写死名单走 false 保持旧版行为。
+     */
+    private static synchronized void hookPanesGateByShape(Class<?> clazz, boolean requireFeatureEnum) {
         if (clazz == null || LICENSE_HOOKED.contains(clazz)) return;
         LICENSE_HOOKED.add(clazz);
         XC_MethodHook forceTrue = new XC_MethodHook() {
@@ -1474,17 +1643,28 @@ public class MultiAppHookModule implements IXposedHookLoadPackage {
                 p.setResult(Boolean.TRUE);
             }
         };
+        // 少数版本闸门改成返回 int 位掩码：全开（7 个功能位 = 0x7F）
+        XC_MethodHook forceMask = new XC_MethodHook() {
+            @Override
+            protected void beforeHookedMethod(MethodHookParam p) {
+                p.setResult(Integer.valueOf(0x7F));
+            }
+        };
         int ok = 0;
         for (java.lang.reflect.Method m : clazz.getDeclaredMethods()) {
             if (m.isSynthetic() || m.isBridge()) continue;
-            if (m.getReturnType() != boolean.class) continue;
+            Class<?> rt = m.getReturnType();
+            if (rt != boolean.class && rt != int.class) continue;
             Class<?>[] ps = m.getParameterTypes();
             if (ps.length != 1 || !ps[0].isEnum()) continue;
+            if (requireFeatureEnum && !hasFeatureFlag(ps[0])) continue;
             try {
-                XposedBridge.hookAllMethods(clazz, m.getName(), forceTrue);
+                XposedBridge.hookAllMethods(clazz, m.getName(),
+                        rt == boolean.class ? forceTrue : forceMask);
                 ok++;
                 XposedBridge.log("[PanesUnlock] 放行闸门 " + clazz.getName() + "."
-                        + m.getName() + "(" + ps[0].getSimpleName() + ")");
+                        + m.getName() + "(" + ps[0].getSimpleName() + ")"
+                        + (rt == boolean.class ? "" : " -> 0x7F"));
             } catch (Throwable t) {
                 XposedBridge.log("[PanesUnlock] 放行闸门失败 " + m.getName() + ": " + t);
             }

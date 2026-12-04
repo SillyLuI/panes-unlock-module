@@ -3,7 +3,7 @@
     {
       "name": "格窗工作台",
       "pkg": "io.github.yishisanren.panes",
-      "note": "bundle_forge 只负责设置页显示；功能闸门是 SystemUI 进程里的 wg.a()，由 MultiAppHookModule.hookPanesLicense 强制为 true",
+      "note": "bundle_forge 只负责设置页显示（LICENSE_ALLOWED 功能位）；4.1.5 真正的功能闸门是 ypgyuyyz.qiwint(功能位)Z / aeyrgd.walzaltsv(功能位)Z / jhbdrj.jjzrwja(功能位)Z，由 MultiAppHookModule.hookPanesLicense 按 boolean(枚举) 形状强制为 true；篡改判定 tbpfbl.xcigvbres() 恒 false，故不再弹「发现篡改模块」",
       "rules": [
         { "type": "bundle_forge" }
       ]
