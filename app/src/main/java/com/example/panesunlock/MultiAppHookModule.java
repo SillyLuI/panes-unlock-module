@@ -1245,6 +1245,13 @@ public class MultiAppHookModule implements IXposedHookLoadPackage {
                 return;
             }
 
+            if (isTamperDetectorShape(c)) {
+                SHAPE_HOOKED.put(c, Boolean.TRUE);
+                XposedBridge.log("[PanesUnlock] 形状命中篡改检测器: " + n);
+                hookTamperDetector(c);
+                return;
+            }
+
             if (isTamperVerdictShape(c)) {
                 SHAPE_HOOKED.put(c, Boolean.TRUE);
                 XposedBridge.log("[PanesUnlock] 形状命中篡改判定: " + n);
@@ -1289,6 +1296,114 @@ public class MultiAppHookModule implements IXposedHookLoadPackage {
         } catch (Throwable ignored) {
         }
         return false;
+    }
+
+    // ---------------- 篡改检测器：切断 Xposed 痕迹采集（4.1.7+） ----------------
+
+    /**
+     * 篡改检测器的形状（跨版本锚点）。
+     *
+     * 4.1.7 起检测器不再只查包管理：它把 "de.robv.android.xposed.XposedBridge"
+     * 写成 int[] 用字符数组解码（躲字符串扫描），拿到的类名再在各类加载器里 forName，
+     * 反射遍历该类的静态/实例字段收集类名（证据 xposed_callback / modern_registry）。
+     * 这一步完全绕过 PackageManager，所以我们抹包名对它无效。
+     *
+     * 三个方法同时出现在同一个默认包类里，正常代码不会撞：
+     *   ([I)Ljava/lang/String;              字符数组解码器
+     *   ()Ljava/lang/Class;                 取 XposedBridge
+     *   (Ljava/lang/Class;)Ljava/util/Set;  反射遍历字段收集类名
+     */
+    private static boolean isTamperDetectorShape(Class<?> c) {
+        boolean decoder = false, klass = false, reflectSet = false;
+        try {
+            for (java.lang.reflect.Method m : c.getDeclaredMethods()) {
+                if (m.isSynthetic() || m.isBridge()) continue;
+                Class<?>[] ps = m.getParameterTypes();
+                Class<?> rt = m.getReturnType();
+                if (ps.length == 1 && ps[0] == int[].class && rt == String.class) {
+                    decoder = true;
+                } else if (ps.length == 0 && rt == Class.class) {
+                    klass = true;
+                } else if (ps.length == 1 && ps[0] == Class.class
+                        && java.util.Set.class.isAssignableFrom(rt)) {
+                    reflectSet = true;
+                }
+                if (decoder && klass && reflectSet) return true;
+            }
+        } catch (Throwable ignored) {
+        }
+        return false;
+    }
+
+    /**
+     * 让检测器“看不见” Xposed，但自身流程照常跑完：
+     *   1) 解码器解出含 xposed 的类名时返回空串 → Class.forName 必然失败 → 取 XposedBridge 返回 null；
+     *   2) 无参返回 Class 的方法，若结果确实是 Xposed 框架类，改为 null；
+     *   3) 无参返回集合的方法（证据集）恒给空集 → xposed_callback / modern_registry 取不到东西。
+     */
+    private static void hookTamperDetector(Class<?> c) {
+        XC_MethodHook scrubDecoded = new XC_MethodHook() {
+            @Override
+            protected void afterHookedMethod(MethodHookParam p) {
+                Object r = p.getResult();
+                if (!(r instanceof String)) return;
+                String s = (String) r;
+                if (s.toLowerCase(java.util.Locale.ROOT).contains("xposed")) {
+                    p.setResult("");
+                }
+            }
+        };
+        XC_MethodHook nullFramework = new XC_MethodHook() {
+            @Override
+            protected void afterHookedMethod(MethodHookParam p) {
+                Object r = p.getResult();
+                if (!(r instanceof Class)) return;
+                String n = ((Class<?>) r).getName();
+                if (n != null && n.toLowerCase(java.util.Locale.ROOT).contains("xposed")) {
+                    p.setResult(null);
+                }
+            }
+        };
+        XC_MethodHook emptyEvidence = new XC_MethodHook() {
+            @Override
+            protected void beforeHookedMethod(MethodHookParam p) {
+                // 按声明返回类型给对应实现，避免 Set/List 强转失败
+                Class<?> rt = p.method != null ? ((java.lang.reflect.Method) p.method).getReturnType() : null;
+                if (rt != null && java.util.Set.class.isAssignableFrom(rt)) {
+                    p.setResult(new java.util.LinkedHashSet<Object>());
+                } else {
+                    p.setResult(new java.util.ArrayList<Object>());
+                }
+            }
+        };
+        int n = 0;
+        for (java.lang.reflect.Method m : c.getDeclaredMethods()) {
+            if (m.isSynthetic() || m.isBridge()) continue;
+            try {
+                Class<?>[] ps = m.getParameterTypes();
+                Class<?> rt = m.getReturnType();
+                if (ps.length == 1 && ps[0] == int[].class && rt == String.class) {
+                    XposedBridge.hookMethod(m, scrubDecoded);
+                    n++;
+                } else if (ps.length == 0 && rt == Class.class) {
+                    XposedBridge.hookMethod(m, nullFramework);
+                    n++;
+                } else if (ps.length == 1 && ps[0] == Class.class
+                        && java.util.Set.class.isAssignableFrom(rt)) {
+                    // xatupxv(Class)Set：反射遍历 XposedBridge 字段收集类名
+                    XposedBridge.hookMethod(m, emptyEvidence);
+                    n++;
+                } else if (ps.length == 0 && !rt.isPrimitive() && rt != String.class
+                        && java.util.Collection.class.isAssignableFrom(rt)) {
+                    // xxshwuye()Set 等：证据集合
+                    XposedBridge.hookMethod(m, emptyEvidence);
+                    n++;
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        XposedBridge.log("[PanesUnlock] 篡改检测器已切断 Xposed 痕迹采集 " + c.getName()
+                + "（" + n + " 个方法，" + c.getClassLoader() + "）");
     }
 
     // ---------------- 主动深度扫描：不依赖类加载时序 ----------------
@@ -1342,6 +1457,7 @@ public class MultiAppHookModule implements IXposedHookLoadPackage {
             }
         } catch (Throwable ignored) {
         }
+        collectXposedLoaders(loaders);
         for (ClassLoader cl : loaders) {
             if (cl == null) continue;
             Class<?> entry;
@@ -1352,11 +1468,63 @@ public class MultiAppHookModule implements IXposedHookLoadPackage {
             }
             if (entry == null) continue;
             int n = scanDexClasses(cl);
+            if (n <= 0) continue;   // 这个加载器扫不出来，换下一个
             deepScanDone = true;
             XposedBridge.log("[PanesUnlock] 深度扫描完成 loader=" + cl + "，默认包类 " + n + " 个");
             return true;
         }
         return false;
+    }
+
+    /**
+     * 从 XposedBridge 的静态 Map 里捞模块的 ClassLoader。
+     * LSPosed 把每个已加载模块（含格窗）的 LSPModuleClassLoader 记在框架的静态表里，
+     * 这张表正是被检测器当成“modern_registry”证据的那个。value / key 都试一遍。
+     */
+    private static void collectXposedLoaders(java.util.Set<ClassLoader> out) {
+        try {
+            Class<?> xb = Class.forName("de.robv.android.xposed.XposedBridge", false, null);
+            for (java.lang.reflect.Field f : xb.getDeclaredFields()) {
+                if (!java.lang.reflect.Modifier.isStatic(f.getModifiers())) continue;
+                if (!Map.class.isAssignableFrom(f.getType())) continue;
+                try {
+                    f.setAccessible(true);
+                    Object v = f.get(null);
+                    if (!(v instanceof Map)) continue;
+                    Map<?, ?> m = (Map<?, ?>) v;
+                    for (Object o : m.values()) {
+                        ClassLoader cl = loaderOf(o);
+                        if (cl != null) out.add(cl);
+                    }
+                    for (Object o : m.keySet()) {
+                        ClassLoader cl = loaderOf(o);
+                        if (cl != null) out.add(cl);
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /** 对象本身或其 classLoader 字段是不是一个 ClassLoader。 */
+    private static ClassLoader loaderOf(Object o) {
+        if (o instanceof ClassLoader) return (ClassLoader) o;
+        if (o == null) return null;
+        try {
+            Class<?> c = o.getClass();
+            while (c != null && c != Object.class) {
+                for (java.lang.reflect.Field f : c.getDeclaredFields()) {
+                    if (!ClassLoader.class.isAssignableFrom(f.getType())) continue;
+                    f.setAccessible(true);
+                    Object v = f.get(o);
+                    if (v instanceof ClassLoader) return (ClassLoader) v;
+                }
+                c = c.getSuperclass();
+            }
+        } catch (Throwable ignored) {
+        }
+        return null;
     }
 
     /** 反射 BaseDexClassLoader.pathList → dexElements → dexFile.entries() 枚举类名。 */

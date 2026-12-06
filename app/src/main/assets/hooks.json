@@ -3,7 +3,7 @@
     {
       "name": "格窗工作台",
       "pkg": "io.github.yishisanren.panes",
-      "note": "bundle_forge 只负责设置页显示（LICENSE_ALLOWED 功能位）；4.1.5 真正的功能闸门是 ypgyuyyz.qiwint(功能位)Z / aeyrgd.walzaltsv(功能位)Z / jhbdrj.jjzrwja(功能位)Z，由 MultiAppHookModule.hookPanesLicense 按 boolean(枚举) 形状强制为 true；篡改判定 tbpfbl.xcigvbres() 恒 false，故不再弹「发现篡改模块」",
+      "note": "bundle_forge 只负责设置页显示（LICENSE_ALLOWED 功能位）；4.1.5 功能闸门 ypgyuyyz.qiwint(功能位)Z / aeyrgd.walzaltsv(功能位)Z / jhbdrj.jjzrwja(功能位)Z，4.1.7 全部改名，统一由 MultiAppHookModule 按 boolean(枚举) 形状强制 true；篡改判定 zewkdbs(原 tbpfbl) 恒 false；4.1.7 新增 bundle_probe（空 Bundle 探测）与 xposed_callback（对 XposedBridge 反射扫类名）两个证据源，分别用「空 Bundle 放行原值」和「检测器形状切断」处理，不再弹「发现篡改模块」",
       "rules": [
         { "type": "bundle_forge" }
       ]
