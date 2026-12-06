@@ -746,7 +746,7 @@ public class MultiAppHookModule implements IXposedHookLoadPackage {
      * 直接读 LICENSE_UNLOCKED / LICENSE_TRIAL，只要返回 true 或非 -1 就判定有人 hook 了
      * BaseBundle。所以空 Bundle 的读取必须放行原值，正常授权 Bundle 才强制。
      */
-    private static boolean isEmptyProbeBundle(MethodHookParam p) {
+    private static boolean isEmptyProbeBundle(XC_MethodHook.MethodHookParam p) {
         try {
             Object self = p.thisObject;
             if (self instanceof android.os.Bundle) {
