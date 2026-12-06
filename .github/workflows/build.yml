@@ -35,10 +35,21 @@ jobs:
 
       - name: Build debug APK
         run: |
+          set -o pipefail
           wget -q https://services.gradle.org/distributions/gradle-8.3-bin.zip -O gradle.zip
           unzip -q gradle.zip
           chmod +x gradle-8.3/bin/gradle
-          ./gradle-8.3/bin/gradle assembleDebug --no-daemon
+          ./gradle-8.3/bin/gradle assembleDebug --no-daemon --stacktrace 2>&1 | tee build.log
+
+      - name: Publish build log on failure
+        if: failure()
+        run: |
+          {
+            echo '### Build log (tail 200)'
+            echo '```'
+            tail -n 200 build.log || true
+            echo '```'
+          } >> $GITHUB_STEP_SUMMARY
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
