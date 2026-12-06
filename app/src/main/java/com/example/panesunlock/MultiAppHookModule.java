@@ -677,6 +677,22 @@ public class MultiAppHookModule implements IXposedHookLoadPackage {
 
     /** 强制 BaseBundle 读取（格窗解锁主机制）。 */
     private void hookBundle(Class<?> baseBundle) {
+        /**
+         * 4.1.7 的「需要会员」Toast 来自 SystemUiLicense.xxshwuye：
+         *   if (bundle != null && bundle.containsKey("...LICENSE_ALLOWED")) { 回调 } else { Toast(需要会员) }
+         * 所以 containsKey 必须对 LICENSE_ALLOWED 也返回 true，否则 getInt 再对也没用。
+         */
+        XC_MethodHook containsHook = new XC_MethodHook() {
+            @Override
+            protected void afterHookedMethod(MethodHookParam p) {
+                if (isEmptyProbeBundle(p)) return;
+                String k = (String) p.args[0];
+                if (K_UNLOCKED.equals(k) || K_TRIAL.equals(k) || K_BACKED.equals(k)
+                        || K_ALLOWED.equals(k) || K_MACHINE.equals(k)) {
+                    p.setResult(true);
+                }
+            }
+        };
         XC_MethodHook boolHook = new XC_MethodHook() {
             @Override
             protected void afterHookedMethod(MethodHookParam p) {
@@ -728,7 +744,7 @@ public class MultiAppHookModule implements IXposedHookLoadPackage {
             }
         };
 
-        hookIfPresent(baseBundle, boolHook, "containsKey", String.class);
+        hookIfPresent(baseBundle, containsHook, "containsKey", String.class);
         hookIfPresent(baseBundle, boolHook, "getBoolean", String.class);
         hookIfPresent(baseBundle, boolHook, "getBoolean", String.class, boolean.class);
         hookIfPresent(baseBundle, longHook, "getLong", String.class);
@@ -1423,9 +1439,10 @@ public class MultiAppHookModule implements IXposedHookLoadPackage {
         Thread t = new Thread(new Runnable() {
             @Override
             public void run() {
-                for (int i = 0; i < 10; i++) {
+                for (int i = 0; i < 15; i++) {
                     try {
-                        Thread.sleep(700);
+                        // 前几次快探（模块 loader 通常早就有了），之后放慢，避免长时间占 CPU
+                        Thread.sleep(i < 6 ? 400 : 1200);
                     } catch (InterruptedException e) {
                         return;
                     }
@@ -1460,18 +1477,35 @@ public class MultiAppHookModule implements IXposedHookLoadPackage {
         collectXposedLoaders(loaders);
         for (ClassLoader cl : loaders) {
             if (cl == null) continue;
-            Class<?> entry;
+            boolean panesLoader = false;
             try {
-                entry = Class.forName(PANES_ENTRY_CLASS, false, cl);
-            } catch (Throwable t) {
-                continue;
+                panesLoader = Class.forName(PANES_ENTRY_CLASS, false, cl) != null;
+            } catch (Throwable ignored) {
             }
-            if (entry == null) continue;
+            // 入口类可能被换掉/加载方式不同，再用 dex 路径兜一轮
+            if (!panesLoader) panesLoader = loaderMentionsPanes(cl);
+            if (!panesLoader) continue;
             int n = scanDexClasses(cl);
             if (n <= 0) continue;   // 这个加载器扫不出来，换下一个
             deepScanDone = true;
             XposedBridge.log("[PanesUnlock] 深度扫描完成 loader=" + cl + "，默认包类 " + n + " 个");
             return true;
+        }
+        return false;
+    }
+
+    /** 该加载器的 dex 路径里是否出现格窗包名（LSPosed 的模块加载器会指向格窗 APK）。 */
+    private static boolean loaderMentionsPanes(ClassLoader cl) {
+        try {
+            Object pathList = readField(cl, "pathList");
+            Object elements = readField(pathList, "dexElements");
+            if (!(elements instanceof Object[])) return false;
+            for (Object el : (Object[]) elements) {
+                Object p = readField(el, "path");
+                if (p == null) continue;
+                if (String.valueOf(p).indexOf(PANES) >= 0) return true;
+            }
+        } catch (Throwable ignored) {
         }
         return false;
     }
