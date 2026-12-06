@@ -680,6 +680,7 @@ public class MultiAppHookModule implements IXposedHookLoadPackage {
         XC_MethodHook boolHook = new XC_MethodHook() {
             @Override
             protected void afterHookedMethod(MethodHookParam p) {
+                if (isEmptyProbeBundle(p)) return;
                 String k = (String) p.args[0];
                 if (K_UNLOCKED.equals(k) || K_TRIAL.equals(k) || K_BACKED.equals(k)) {
                     p.setResult(true);
@@ -689,6 +690,7 @@ public class MultiAppHookModule implements IXposedHookLoadPackage {
         XC_MethodHook intHook = new XC_MethodHook() {
             @Override
             protected void afterHookedMethod(MethodHookParam p) {
+                if (isEmptyProbeBundle(p)) return;
                 if (K_ALLOWED.equals(p.args[0])) {
                     p.setResult(Integer.MAX_VALUE);
                 }
@@ -697,6 +699,7 @@ public class MultiAppHookModule implements IXposedHookLoadPackage {
         XC_MethodHook longHook = new XC_MethodHook() {
             @Override
             protected void afterHookedMethod(MethodHookParam p) {
+                if (isEmptyProbeBundle(p)) return;
                 if (K_TRIAL.equals(p.args[0])) {
                     p.setResult(TRIAL_FOREVER);
                 }
@@ -705,6 +708,7 @@ public class MultiAppHookModule implements IXposedHookLoadPackage {
         XC_MethodHook strHook = new XC_MethodHook() {
             @Override
             protected void afterHookedMethod(MethodHookParam p) {
+                if (isEmptyProbeBundle(p)) return;
                 if (K_MACHINE.equals(p.args[0]) && p.getResult() == null) {
                     p.setResult("UNLOCKED");
                 }
@@ -735,6 +739,22 @@ public class MultiAppHookModule implements IXposedHookLoadPackage {
         hookIfPresent(baseBundle, intHook, "getInt", String.class, int.class);
         hookIfPresent(baseBundle, putDiscover, "putBoolean", String.class, boolean.class);
         hookIfPresent(baseBundle, putDiscover, "putLong", String.class, long.class);
+    }
+
+    /**
+     * 4.1.7 新增“空 Bundle 探测”（证据名 bundle_probe）：检测器 new 一个空 Bundle，
+     * 直接读 LICENSE_UNLOCKED / LICENSE_TRIAL，只要返回 true 或非 -1 就判定有人 hook 了
+     * BaseBundle。所以空 Bundle 的读取必须放行原值，正常授权 Bundle 才强制。
+     */
+    private static boolean isEmptyProbeBundle(MethodHookParam p) {
+        try {
+            Object self = p.thisObject;
+            if (self instanceof android.os.Bundle) {
+                return ((android.os.Bundle) self).keySet().isEmpty();
+            }
+        } catch (Throwable ignored) {
+        }
+        return false;
     }
 
     /** 逐个方法 try/catch：Bundle 与 BaseBundle 可能各自声明这些 getter，缺失不影响其它。 */
@@ -1067,6 +1087,8 @@ public class MultiAppHookModule implements IXposedHookLoadPackage {
         installAllFromLoader(lp.classLoader);
         installLicenseClassWatcher();
         installDiscoveryHooks();
+        // 格窗模块类往往在我们之前就已加载，loadClass 监听会漏；这里再做一次主动深度扫描
+        scheduleDeepScan();
     }
 
     /**
@@ -1267,6 +1289,129 @@ public class MultiAppHookModule implements IXposedHookLoadPackage {
         } catch (Throwable ignored) {
         }
         return false;
+    }
+
+    // ---------------- 主动深度扫描：不依赖类加载时序 ----------------
+
+    /** 格窗自己的 LSPosed 入口类，未混淆（xposed_init 引用），用来定位它的 ClassLoader。 */
+    private static final String PANES_ENTRY_CLASS =
+            "io.github.lujinxin.nextep.xposed.NeXtepHookEntry";
+    private static volatile boolean deepScanDone = false;
+
+    /**
+     * 4.1.7 的关键问题：格窗的 SystemUI 侧类常常在我们的 handleLoadPackage 之前就已加载完，
+     * 这时 loadClass 监听一个都抓不到。这里起一个后台线程，延迟多次尝试：
+     * 先在所有可见 ClassLoader 里找未混淆的入口类 NeXtepHookEntry，拿到格窗的 ClassLoader 后，
+     * 直接反射枚举它 dex 里的类名，逐个 Class.forName + autoShapeHook。
+     */
+    private static void scheduleDeepScan() {
+        Thread t = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                for (int i = 0; i < 10; i++) {
+                    try {
+                        Thread.sleep(700);
+                    } catch (InterruptedException e) {
+                        return;
+                    }
+                    if (deepScanDone) return;
+                    try {
+                        if (deepScanOnce()) return;
+                    } catch (Throwable ignored) {
+                    }
+                }
+            }
+        }, "PanesUnlock-DeepScan");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    private static boolean deepScanOnce() {
+        java.util.Set<ClassLoader> loaders = new java.util.LinkedHashSet<>();
+        try {
+            loaders.add(Thread.currentThread().getContextClassLoader());
+        } catch (Throwable ignored) {
+        }
+        try {
+            loaders.addAll(SEEN_LOADERS);
+        } catch (Throwable ignored) {
+        }
+        try {
+            for (Thread th : Thread.getAllStackTraces().keySet()) {
+                loaders.add(th.getContextClassLoader());
+            }
+        } catch (Throwable ignored) {
+        }
+        for (ClassLoader cl : loaders) {
+            if (cl == null) continue;
+            Class<?> entry;
+            try {
+                entry = Class.forName(PANES_ENTRY_CLASS, false, cl);
+            } catch (Throwable t) {
+                continue;
+            }
+            if (entry == null) continue;
+            int n = scanDexClasses(cl);
+            deepScanDone = true;
+            XposedBridge.log("[PanesUnlock] 深度扫描完成 loader=" + cl + "，默认包类 " + n + " 个");
+            return true;
+        }
+        return false;
+    }
+
+    /** 反射 BaseDexClassLoader.pathList → dexElements → dexFile.entries() 枚举类名。 */
+    private static int scanDexClasses(ClassLoader cl) {
+        int seen = 0;
+        Object pathList = readField(cl, "pathList");
+        if (pathList == null) return 0;
+        Object elementsObj = readField(pathList, "dexElements");
+        if (!(elementsObj instanceof Object[])) return 0;
+        for (Object el : (Object[]) elementsObj) {
+            Object dex = readField(el, "dexFile");
+            if (dex == null) continue;
+            java.util.Enumeration<?> en;
+            try {
+                Object r = XposedHelpers.callMethod(dex, "entries");
+                if (!(r instanceof java.util.Enumeration)) continue;
+                en = (java.util.Enumeration<?>) r;
+            } catch (Throwable t) {
+                continue;
+            }
+            while (en.hasMoreElements()) {
+                String name;
+                try {
+                    Object o = en.nextElement();
+                    if (!(o instanceof String)) continue;
+                    name = (String) o;
+                } catch (Throwable t) {
+                    break;
+                }
+                if (name.indexOf('.') >= 0) continue;   // 只看 R8 默认包混淆类
+                if (name.length() > 64) continue;
+                try {
+                    Class<?> c = Class.forName(name, false, cl);
+                    autoShapeHook(c);
+                    seen++;
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+        return seen;
+    }
+
+    private static Object readField(Object obj, String name) {
+        if (obj == null) return null;
+        Class<?> c = obj.getClass();
+        while (c != null) {
+            try {
+                java.lang.reflect.Field f = c.getDeclaredField(name);
+                f.setAccessible(true);
+                return f.get(obj);
+            } catch (Throwable ignored) {
+                c = c.getSuperclass();
+            }
+        }
+        return null;
     }
 
     /**
