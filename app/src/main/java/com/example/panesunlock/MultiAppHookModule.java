@@ -1100,6 +1100,7 @@ public class MultiAppHookModule implements IXposedHookLoadPackage {
     private void hookPanesLicense(XC_LoadPackage.LoadPackageParam lp) {
         XposedBridge.log("[PanesUnlock] 已注入进程 " + lp.packageName + " / " + lp.processName);
         LP_CLASS_LOADER = lp.classLoader;
+        if (lp.classLoader != null) SEEN_LOADERS.add(lp.classLoader);
         installAllFromLoader(lp.classLoader);
         installLicenseClassWatcher();
         installDiscoveryHooks();
@@ -1220,7 +1221,7 @@ public class MultiAppHookModule implements IXposedHookLoadPackage {
      * 4.0.x/4.1.x 依次出现 COMPARE / SCENES / WIDE_VIDEO / PAUSE / TIERS / IMMERSIVE / RECENT_CLIP。
      */
     private static final String[] FEATURE_ENUM_MARKERS = {
-            "IMMERSIVE", "COMPARE", "SCENES", "WIDE_VIDEO", "RECENT_CLIP"
+            "IMMERSIVE", "COMPARE", "SCENES", "WIDE_VIDEO", "RECENT_CLIP", "PAUSE", "TIERS"
     };
 
     /**
@@ -1250,7 +1251,8 @@ public class MultiAppHookModule implements IXposedHookLoadPackage {
             }
             for (java.lang.reflect.Method m : methods) {
                 if (m.isSynthetic() || m.isBridge()) continue;
-                if (m.getReturnType() != boolean.class) continue;
+                // 闸门有 boolean 和 int 位掩码两种返回
+                if (m.getReturnType() != boolean.class && m.getReturnType() != int.class) continue;
                 Class<?>[] ps = m.getParameterTypes();
                 if (ps.length != 1 || !ps[0].isEnum()) continue;
                 if (!hasFeatureFlag(ps[0])) continue;
@@ -1279,8 +1281,12 @@ public class MultiAppHookModule implements IXposedHookLoadPackage {
     }
 
     /**
-     * 读枚举常量名判断是不是“功能位枚举”。
-     * 用 Field.isEnumConstant() 而不是 getEnumConstants()，避免在 loadClass 期间提前触发枚举类初始化。
+     * 判断是不是“功能位枚举”。
+     *
+     * 4.1.5 及以前：枚举常量字段名就是 COMPARE/SCENES/...，直接读字段名即可（不触发枚举初始化）。
+     * 4.1.7 起：R8 连枚举常量的字段名也混淆成 cxddlpsg/scnkyfnv/...，
+     * 但 Enum.name() 仍是 COMPARE/SCENES/WIDE_VIDEO/PAUSE/TIERS/IMMERSIVE/RECENT_CLIP
+     * （见 <clinit>：new juqlioq("COMPARE",0,"compare",1)），所以再按 name() 兜一轮。
      */
     private static boolean hasFeatureFlag(Class<?> enumType) {
         try {
@@ -1289,6 +1295,19 @@ public class MultiAppHookModule implements IXposedHookLoadPackage {
                 String fn = f.getName();
                 for (String marker : FEATURE_ENUM_MARKERS) {
                     if (marker.equals(fn)) return true;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        try {
+            Object[] constants = enumType.getEnumConstants();
+            if (constants != null) {
+                for (Object o : constants) {
+                    if (!(o instanceof java.lang.Enum)) continue;
+                    String nm = ((java.lang.Enum<?>) o).name();
+                    for (String marker : FEATURE_ENUM_MARKERS) {
+                        if (marker.equals(nm)) return true;
+                    }
                 }
             }
         } catch (Throwable ignored) {
@@ -1424,9 +1443,16 @@ public class MultiAppHookModule implements IXposedHookLoadPackage {
 
     // ---------------- 主动深度扫描：不依赖类加载时序 ----------------
 
-    /** 格窗自己的 LSPosed 入口类，未混淆（xposed_init 引用），用来定位它的 ClassLoader。 */
-    private static final String PANES_ENTRY_CLASS =
-            "io.github.lujinxin.nextep.xposed.NeXtepHookEntry";
+    /**
+     * 用来认格窗 ClassLoader 的探针类，都是未混淆的名字：
+     * NeXtepHookEntry 是 xposed_init 入口；SystemUiLicense 是格窗自己的配置类。
+     * 任一能在某个加载器里加载出来，就说明拿到了格窗的 dex。
+     */
+    private static final String[] PANES_PROBES = {
+            "io.github.lujinxin.nextep.xposed.NeXtepHookEntry",
+            "io.github.lujinxin.nextep.config.SystemUiLicense",
+            "io.github.lujinxin.nextep.config.SettingsScreen"
+    };
     private static volatile boolean deepScanDone = false;
 
     /**
@@ -1478,9 +1504,14 @@ public class MultiAppHookModule implements IXposedHookLoadPackage {
         for (ClassLoader cl : loaders) {
             if (cl == null) continue;
             boolean panesLoader = false;
-            try {
-                panesLoader = Class.forName(PANES_ENTRY_CLASS, false, cl) != null;
-            } catch (Throwable ignored) {
+            for (String probe : PANES_PROBES) {
+                try {
+                    if (Class.forName(probe, false, cl) != null) {
+                        panesLoader = true;
+                        break;
+                    }
+                } catch (Throwable ignored) {
+                }
             }
             // 入口类可能被换掉/加载方式不同，再用 dex 路径兜一轮
             if (!panesLoader) panesLoader = loaderMentionsPanes(cl);
@@ -1520,19 +1551,26 @@ public class MultiAppHookModule implements IXposedHookLoadPackage {
             Class<?> xb = Class.forName("de.robv.android.xposed.XposedBridge", false, null);
             for (java.lang.reflect.Field f : xb.getDeclaredFields()) {
                 if (!java.lang.reflect.Modifier.isStatic(f.getModifiers())) continue;
-                if (!Map.class.isAssignableFrom(f.getType())) continue;
                 try {
                     f.setAccessible(true);
                     Object v = f.get(null);
-                    if (!(v instanceof Map)) continue;
-                    Map<?, ?> m = (Map<?, ?>) v;
-                    for (Object o : m.values()) {
-                        ClassLoader cl = loaderOf(o);
-                        if (cl != null) out.add(cl);
-                    }
-                    for (Object o : m.keySet()) {
-                        ClassLoader cl = loaderOf(o);
-                        if (cl != null) out.add(cl);
+                    ClassLoader direct = loaderOf(v);
+                    if (direct != null) out.add(direct);
+                    if (v instanceof Map) {
+                        Map<?, ?> m = (Map<?, ?>) v;
+                        for (Object o : m.values()) {
+                            ClassLoader cl = loaderOf(o);
+                            if (cl != null) out.add(cl);
+                        }
+                        for (Object o : m.keySet()) {
+                            ClassLoader cl = loaderOf(o);
+                            if (cl != null) out.add(cl);
+                        }
+                    } else if (v instanceof Iterable) {
+                        for (Object o : (Iterable<?>) v) {
+                            ClassLoader cl = loaderOf(o);
+                            if (cl != null) out.add(cl);
+                        }
                     }
                 } catch (Throwable ignored) {
                 }
